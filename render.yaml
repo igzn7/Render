@@ -1,0 +1,9 @@
+# Render Blueprint (opcional). Se preferir, crie o serviço pelo site e preencha os mesmos campos.
+services:
+  - type: web
+    name: rft27-server
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node server.js
+    healthCheckPath: /health
