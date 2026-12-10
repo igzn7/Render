@@ -15,7 +15,7 @@
 //  Mensagens (JSON {"t": tipo, ...}). Cliente -> servidor:
 //    hello {v,id,name,level,skin}  ping {n}  list  create_room {title,field,duration,golden,locked,password}
 //    join_room {id,password}  leave_room  move_player {cid,team}  room_config {field,duration,golden}
-//    start_match  pos {x,z,vx,vz}
+//    start_match  pos {x,z,vx,vz,b?}  ball_claim  goal {team,sc}
 //  Servidor -> cliente:
 //    welcome {cid,region,online}  pong {n}  rooms {rooms,online}  room {room,you}  left {reason}
 //    match_start {room}  snap {s:[[cid,x,z,vx,vz],...]}  error {code}
@@ -37,14 +37,18 @@ const DURATIONS = [120, 180, 300, 420, 600];     // segundos
 const SKIN_KEYS = ['pattern', 'c1', 'c2', 'icon', 'text', 'border', 'rot', 'bstyle', 'icolor', 'isize', 'irot'];
 const TEAMS = ['red', 'blue', 'spec'];
 const MAX_CONNECTIONS = 200;
-const SNAP_MS = 50;            // 20 envios de posição por segundo
+const SNAP_MS = 33;            // ~30 envios de posição por segundo
+const BALL_HOLD_MS = 100;      // depois de pegar a bola, ninguém tira de você por este tempo (evita briga de dono)
 const HEARTBEAT_MS = 5000;     // a cada 5 s manda um ping; quem não responde cai
-const MAX_MSGS_PER_SEC = 60;   // anti-spam (a posição usa ~20 por segundo)
+const MAX_MSGS_PER_SEC = 90;   // anti-spam (a posição usa ~30 por segundo)
 const MAX_FRAME = 64 * 1024;
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
 let nextCid = 1;
+let nextBotCid = 1000000;
 const conns = new Map();       // cid -> conexão
+const chatHistory = { br: [], global: [] };   // últimas mensagens (somem se o servidor reiniciar)
+const CHAT_KEEP = 30;
 const rooms = new Map();       // id da sala -> sala
 
 function log(...a) { console.log(new Date().toISOString().slice(11, 19), ...a); }
@@ -202,24 +206,13 @@ function num(v, lim) {
 }
 
 const err = (c, code) => wsSend(c, { t: 'error', code });
-const onlineCount = () => [...conns.values()].filter((c) => c.hello).length;
+const onlineCount = () => [...conns.values()].filter((c) => c.hello && !c.chat).length;
 
 // ---------- salas ----------
 const perTeam = (r) => FIELDS[r.field];
 const cap = (r) => 2 * perTeam(r) + SPECTATOR_SLOTS;
 const teamCount = (r, team) => r.members.filter((cid) => r.teams[cid] === team).length;
 const modeText = (r) => (r.golden ? 'GOL DE OURO' : 'CLÁSSICO');
-
-// Time com menos jogadores (se tiver vaga); senão espectador.
-function autoTeam(r) {
-  const n = perTeam(r);
-  const red = teamCount(r, 'red');
-  const blue = teamCount(r, 'blue');
-  if (red <= blue && red < n) return 'red';
-  if (blue < n) return 'blue';
-  if (red < n) return 'red';
-  return 'spec';
-}
 
 function summary(r) {
   const owner = conns.get(r.owner);
@@ -236,7 +229,8 @@ function full(r) {
     locked: r.pwHash !== '', owner: r.owner, region: REGION, cap: cap(r), per_team: perTeam(r),
     members: r.members.map((cid) => {
       const p = conns.get(cid);
-      return { cid, name: p ? p.name : '?', level: p ? p.level : 1, skin: p ? p.skin : {}, team: r.teams[cid] || 'spec' };
+      const bot = r.bots && r.bots[cid];
+      return { cid, name: p ? p.name : (bot ? bot.name : '?'), level: p ? p.level : 1, skin: p ? p.skin : {}, team: r.teams[cid] || 'spec', is_bot: !!bot };
     }),
   };
 }
@@ -251,7 +245,7 @@ function broadcastRoom(r) {
 
 function addMember(r, c) {
   r.members.push(c.cid);
-  r.teams[c.cid] = autoTeam(r);
+  r.teams[c.cid] = 'spec';
   c.room = r;
   c.x = null; c.z = null; c.vx = 0; c.vz = 0;
 }
@@ -264,8 +258,14 @@ function leaveRoom(c, reason, notify = true) {
   r.members = r.members.filter((cid) => cid !== c.cid);
   delete r.teams[c.cid];
   log('saiu da sala', r.id, '| cid=' + c.cid, c.name, '| restam:', r.members.length);
-  if (r.members.length === 0) { rooms.delete(r.id); log('sala removida', r.id); return; }
-  if (r.owner === c.cid) { r.owner = r.members[0]; log('novo REF da sala', r.id, '| cid=' + r.owner); }   // o mais antigo vira o REF
+  // Bots não mantêm uma sala viva quando o último jogador humano sai.
+  if (!r.members.some((cid) => conns.has(cid))) { rooms.delete(r.id); log('sala removida (sem jogadores humanos)', r.id); return; }
+  if (r.owner === c.cid) { r.owner = r.members.find((cid) => conns.has(cid)) || r.members[0]; log('novo REF da sala', r.id, '| cid=' + r.owner); }   // o mais antigo vira o REF
+  if (r.live && r.ball.owner === c.cid) {   // quem simulava a bola saiu: a bola passa para outro jogador
+    r.ball.owner = pickBallOwner(r);
+    r.ball.at = 0;
+    broadcastBallOwner(r);
+  }
   broadcastRoom(r);
   r.dirty = true;
 }
@@ -298,7 +298,8 @@ function onCreate(c, m) {
   const r = {
     id, title, owner: c.cid, field, duration, golden: m.golden === true, salt,
     pwHash: pw ? crypto.createHash('sha256').update(salt + pw).digest('hex') : '',
-    members: [], teams: {}, live: false, dirty: false,
+    members: [], teams: {}, bots: {}, botStates: {}, live: false, dirty: false,
+    ball: { owner: null, state: null, at: 0, dirty: false },
   };
   rooms.set(id, r);
   addMember(r, c);
@@ -323,6 +324,35 @@ function onJoin(c, m) {
   broadcastRoom(r);
 }
 
+// Bots são jogadores virtuais controlados pelo servidor; não ocupam uma conexão real.
+function onAddBot(c) {
+  const r = ownerRoom(c);
+  if (!r || r.live) return;
+  if (r.members.length >= cap(r)) return err(c, 'sala_cheia');
+  const red = teamCount(r, 'red'), blue = teamCount(r, 'blue');
+  const hostTeam = r.teams[c.cid] || 'spec';
+  let team = hostTeam === 'red' ? 'blue' : (hostTeam === 'blue' ? 'red' : 'blue');
+  if (teamCount(r, team) >= perTeam(r)) team = team === 'blue' ? 'red' : 'blue';
+  if (teamCount(r, team) >= perTeam(r)) return err(c, 'time_cheio');
+  const id = nextBotCid--;
+  const n = Object.keys(r.bots).length + 1;
+  r.members.push(id);
+  r.teams[id] = team;
+  r.bots[id] = { name: 'Bot ' + n };
+  r.botStates[id] = { x: team === 'red' ? -5.5 : 5.5, z: 0, vx: 0, vz: 0 };
+  broadcastRoom(r);
+}
+
+function onRemoveBot(c, m) {
+  const r = ownerRoom(c);
+  if (!r || r.live) return;
+  const id = Number(m.cid);
+  if (!r.bots[id]) return;
+  delete r.bots[id]; delete r.botStates[id]; delete r.teams[id];
+  r.members = r.members.filter((cid) => cid !== id);
+  broadcastRoom(r);
+}
+
 // Só o REF (dono) pode mexer em times e configurações.
 function ownerRoom(c) {
   const r = c.room;
@@ -341,6 +371,7 @@ function onMove(c, m) {
   r.teams[target] = team;
   const p = conns.get(target);
   if (p) { p.x = null; p.z = null; }
+  else if (r.botStates[target]) r.botStates[target] = { x: team === 'red' ? -5.5 : 5.5, z: 0, vx: 0, vz: 0 };
   broadcastRoom(r);
 }
 
@@ -372,17 +403,68 @@ function shrinkTeams(r) {
   }
 }
 
+// Quem simula a bola no começo: o REF se ele joga; senão o primeiro jogador de time.
+function pickBallOwner(r) {
+  const isPlayer = (cid) => r.teams[cid] === 'red' || r.teams[cid] === 'blue';
+  if (isPlayer(r.owner)) return r.owner;
+  const p = r.members.find(isPlayer);
+  return p === undefined ? null : p;
+}
+
+function broadcastBallOwner(r) {
+  const o = r.ball.owner === null ? -1 : r.ball.owner;
+  for (const cid of r.members) {
+    const p = conns.get(cid);
+    if (p) wsSend(p, { t: 'ball_owner', o });
+  }
+}
+
+// Quem encosta na bola (ou aperta chute perto dela) pede a bola; o servidor decide quem é o dono.
+function onBallClaim(c) {
+  const r = c.room;
+  if (!r || !r.live) return;
+  if (r.teams[c.cid] !== 'red' && r.teams[c.cid] !== 'blue') return;
+  const b = r.ball;
+  if (b.owner === c.cid) return;
+  const now = Date.now();
+  if (b.owner !== null && conns.has(b.owner) && now - b.at < BALL_HOLD_MS) {
+    wsSend(c, { t: 'ball_owner', o: b.owner });   // recusado: continua com quem pegou primeiro
+    return;
+  }
+  b.owner = c.cid;
+  b.at = now;
+  broadcastBallOwner(r);
+}
+
+function onGoal(c, m) {
+  const r = c.room;
+  if (!r || !r.live || r.ball.owner !== c.cid) return;
+  const team = Number(m.team) === 1 ? 1 : 0;
+  const sc = parseInt(m.sc, 10);
+  for (const cid of r.members) {
+    const p = conns.get(cid);
+    if (p && p !== c) wsSend(p, { t: 'goal', team, sc: Number.isFinite(sc) ? sc : -1 });
+  }
+}
+
 function onStart(c) {
   const r = ownerRoom(c);
   if (!r) return;
   if (teamCount(r, 'red') < 1 || teamCount(r, 'blue') < 1) return err(c, 'times_incompletos');
   r.live = true;
   r.dirty = false;
+  r.ball = { owner: pickBallOwner(r), state: null, at: 0, dirty: false };
+  for (const [id, bot] of Object.entries(r.bots)) {
+    const team = r.teams[id];
+    r.botStates[id] = { x: team === 'red' ? -5.5 : 5.5, z: 0, vx: 0, vz: 0 };
+  }
+  r.dirty = true;
   const f = full(r);
   for (const cid of r.members) {
     const p = conns.get(cid);
     if (p) { p.x = null; p.z = null; wsSend(p, { t: 'match_start', room: f }); }
   }
+  broadcastBallOwner(r);
   log('PARTIDA começou na sala', r.id, '| jogadores:', r.members.length);
 }
 
@@ -411,14 +493,34 @@ function onText(c, text) {
   if (!c.hello) return;   // antes do hello ninguém faz nada
 
   switch (t) {
+    case 'chat_join':
+      c.chat = true;
+      wsSend(c, { t: 'chat_ready' });
+      for (const ch of Object.keys(chatHistory)) for (const msg of chatHistory[ch]) wsSend(c, msg);
+      break;
+    case 'chat': {
+      const ch = m.ch === 'global' ? 'global' : 'br';
+      const text = String(m.text || '').replace(/[\u0000-\u001f\u007f\u202a-\u202e]/g, '').trim().slice(0, 120);
+      if (!c.chat || !text || Date.now() - (c.lastChat || 0) < 1500) break;   // anti-flood
+      c.lastChat = Date.now();
+      const msg = { t: 'chat', ch, name: c.name, text };
+      chatHistory[ch].push(msg);
+      if (chatHistory[ch].length > CHAT_KEEP) chatHistory[ch].shift();
+      for (const other of conns.values()) if (other.chat) wsSend(other, msg);
+      break;
+    }
     case 'ping': wsSend(c, { t: 'pong', n: parseInt(m.n, 10) || 0 }); break;
     case 'list': wsSend(c, { t: 'rooms', rooms: [...rooms.values()].map(summary), online: onlineCount() }); break;
     case 'create_room': onCreate(c, m); break;
     case 'join_room': onJoin(c, m); if (c.badPw > MAX_BAD_PASSWORDS) c.socket.destroy(); break;
     case 'leave_room': leaveRoom(c, 'saiu'); break;
     case 'move_player': onMove(c, m); break;
+    case 'add_bot': onAddBot(c); break;
+    case 'remove_bot': onRemoveBot(c, m); break;
     case 'room_config': onConfig(c, m); break;
     case 'start_match': onStart(c); break;
+    case 'ball_claim': onBallClaim(c); break;
+    case 'goal': onGoal(c, m); break;
     case 'pos': {
       // posição só vale durante a partida e para quem joga (espectador não manda)
       const r = c.room;
@@ -426,6 +528,11 @@ function onText(c, text) {
         c.x = num(m.x, 500); c.z = num(m.z, 500);
         c.vx = num(m.vx, 100); c.vz = num(m.vz, 100);
         r.dirty = true;
+        // o dono da bola manda junto o estado dela: [x, y, z, vx, vy, vz]
+        if (Array.isArray(m.b) && m.b.length === 6 && r.ball.owner === c.cid) {
+          r.ball.state = [num(m.b[0], 500), num(m.b[1], 50), num(m.b[2], 500), num(m.b[3], 100), num(m.b[4], 100), num(m.b[5], 100)];
+          r.ball.dirty = true;
+        }
       }
       break;
     }
@@ -441,15 +548,45 @@ setInterval(() => {
   for (const r of rooms.values()) {
     if (!r.live || !r.dirty) continue;
     r.dirty = false;
-    const states = r.members.map((cid) => conns.get(cid)).filter((p) => p && p.x !== null);
+    const sendBall = r.ball.dirty && r.ball.state;
+    r.ball.dirty = false;
+    const states = r.members.map((cid) => {
+      const p = conns.get(cid);
+      if (p && p.x !== null) return { cid: p.cid, x: p.x, z: p.z, vx: p.vx, vz: p.vz };
+      const bot = r.botStates[cid];
+      return bot ? { cid: Number(cid), ...bot } : null;
+    }).filter(Boolean);
     for (const cid of r.members) {
       const to = conns.get(cid);
       if (!to) continue;
-      const s = states.filter((p) => p !== to).map((p) => [p.cid, r3(p.x), r3(p.z), r3(p.vx), r3(p.vz)]);
-      if (s.length) wsSend(to, { t: 'snap', s });
+      const s = states.filter((p) => p.cid !== cid).map((p) => [p.cid, r3(p.x), r3(p.z), r3(p.vx), r3(p.vz)]);
+      const msg = { t: 'snap', s };
+      if (sendBall && r.ball.owner !== cid) msg.b = r.ball.state.map(r3);   // o dono não recebe a própria bola de volta
+      if (s.length || msg.b) wsSend(to, msg);
     }
   }
 }, SNAP_MS);
+
+// IA simples dos bots: aproxima-se da bola (ou do centro enquanto ela ainda não foi sincronizada).
+setInterval(() => {
+  for (const r of rooms.values()) {
+    if (!r.live || !Object.keys(r.bots).length) continue;
+    const targetX = r.ball.state ? r.ball.state[0] : 0;
+    const targetZ = r.ball.state ? r.ball.state[2] : 0;
+    for (const [rawId, bot] of Object.entries(r.bots)) {
+      const id = Number(rawId), st = r.botStates[id];
+      if (!st) continue;
+      const dx = targetX - st.x, dz = targetZ - st.z;
+      const dist = Math.hypot(dx, dz);
+      const speed = Math.min(4.2, dist * 1.8);
+      st.vx = dist > 0.08 ? dx / dist * speed : 0;
+      st.vz = dist > 0.08 ? dz / dist * speed : 0;
+      st.x = Math.max(-8.5, Math.min(8.5, st.x + st.vx * 0.05));
+      st.z = Math.max(-5.5, Math.min(5.5, st.z + st.vz * 0.05));
+      r.dirty = true;
+    }
+  }
+}, 50);
 
 // Batimento: manda ping a cada 5 s; quem não respondeu desde o último é considerado caído.
 setInterval(() => {
