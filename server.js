@@ -23,7 +23,7 @@
 //            club_accept {club}  club_decline {club}  club_leave
 //  Servidor -> cliente:
 //    welcome {cid,region,online}  pong {n}  rooms {rooms,online}  room {room,you}  left {reason}
-//    room_chat {cid,name,text}
+//    room_chat {cid,name,text,verified,region,tag}
 //    ball_owner {o}  ball {s}  goal {team,scorer}
 //    match_pause {on}  match_cancel  room_invite {from,room}   (room agora traz live e paused)
 //    match_start {room}  snap {s:[[cid,x,z,vx,vz],...]}  error {code}
@@ -57,9 +57,7 @@ const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
 let nextCid = 1;
 const conns = new Map();       // cid -> conexão
-const chatHistory = { br: [], global: [] };   // últimas mensagens (somem se o servidor reiniciar)
-const clubChat = new Map();   // chave do clube (nome em minúsculas) -> últimas mensagens do canal CLUBE
-const CHAT_KEEP = 30;
+// O chat NÃO guarda histórico: quem entra vê o chat vazio e só recebe as mensagens novas.
 const BallSim = require('./ballsim.js');
 const rooms = new Map();       // id da sala -> sala
 
@@ -86,6 +84,15 @@ function wsSend(c, obj) {
   try {
     c.socket.write(encodeFrame(0x1, Buffer.from(JSON.stringify(obj), 'utf8')));
   } catch (e) { /* o 'close' cuida disso */ }
+}
+
+// Mensagem "perecível" (posição/bola): se o socket já tem fila grande (rede lenta), descarta em vez de empilhar.
+// Assim, quando a rede volta, chega o estado ATUAL e não 3 segundos de passado.
+const MAX_BACKLOG = 4096;
+function wsSendLossy(c, obj) {
+  if (c.closed) return;
+  if (c.socket.writableLength > MAX_BACKLOG) return;
+  wsSend(c, obj);
 }
 
 function wsClose(c, code) {
@@ -527,7 +534,8 @@ setInterval(() => {
         r.sim.last = -1;
         log('GOL do time', ev.team, 'na sala', r.id);
       }
-      if (simTick % 2 === 0 || ev) sendRoom(r, { t: 'ball', s: BallSim.state(r.sim) });   // 30x por segundo
+      if (ev) sendRoom(r, { t: 'ball', s: BallSim.state(r.sim) });
+      else if (simTick % 2 === 0) { const bm = { t: 'ball', s: BallSim.state(r.sim) }; for (const cid of r.members) { const p = conns.get(cid); if (p) wsSendLossy(p, bm); } }   // 30x por segundo
     }
   }
 }, 1000 / 60);
@@ -540,7 +548,7 @@ function onRoomChat(c, m) {   // chat da sala: todos os membros veem (lobby e pa
   const text = String(m.text == null ? '' : m.text).replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 120);
   if (!text) return;
   c.lastRoomChat = now;
-  sendRoom(r, { t: 'room_chat', cid: c.cid, name: c.name, text });
+  sendRoom(r, { t: 'room_chat', cid: c.cid, name: c.name, text, verified: c.verified || '', region: c.region || 'br', tag: c.clubTag || '' });
 }
 
 function onRoomInvite(c, m) {   // qualquer membro convida; o convidado entra sem senha
@@ -913,9 +921,7 @@ function onText(c, text) {
   switch (t) {
     case 'chat_join':
       c.chat = true;
-      wsSend(c, { t: 'chat_ready' });
-      for (const ch of Object.keys(chatHistory)) for (const msg of chatHistory[ch]) wsSend(c, msg);
-      if (c.clubKey) for (const msg of clubChat.get(c.clubKey) || []) wsSend(c, msg);
+      wsSend(c, { t: 'chat_ready', fresh: true });   // fresh = não manda histórico: o chat começa vazio a cada vez que o jogo abre
       break;
     case 'chat': {
       const ch = m.ch === 'global' ? 'global' : (m.ch === 'club' ? 'club' : 'br');
@@ -923,15 +929,10 @@ function onText(c, text) {
       if (!c.chat || !text || Date.now() - (c.lastChat || 0) < 1500) break;   // anti-flood
       if (ch === 'club' && !c.clubKey) break;                                   // sem clube não tem canal CLUBE
       c.lastChat = Date.now();
-      const msg = { t: 'chat', ch, name: c.name, text, verified: c.verified || '', region: c.region || 'br', tag: c.clubTag || '' };
+      const msg = { t: 'chat', ch, name: c.name, text, verified: c.verified || '', region: c.region || 'br', tag: c.clubTag || '', ts: Date.now() };
       if (ch === 'club') {
-        const h = clubChat.get(c.clubKey) || [];
-        h.push(msg); if (h.length > CHAT_KEEP) h.shift();
-        clubChat.set(c.clubKey, h);
         for (const other of conns.values()) if (other.chat && other.clubKey === c.clubKey) wsSend(other, msg);
       } else {
-        chatHistory[ch].push(msg);
-        if (chatHistory[ch].length > CHAT_KEEP) chatHistory[ch].shift();
         for (const other of conns.values()) if (other.chat) wsSend(other, msg);
       }
       break;
@@ -991,7 +992,7 @@ setInterval(() => {
       const to = conns.get(cid);
       if (!to) continue;
       const s = states.filter((p) => p !== to).map((p) => [p.cid, r3(p.x), r3(p.z), r3(p.vx), r3(p.vz)]);
-      if (s.length) wsSend(to, { t: 'snap', s });
+      if (s.length) wsSendLossy(to, { t: 'snap', s });
     }
   }
 }, SNAP_MS);
