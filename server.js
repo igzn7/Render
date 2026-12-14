@@ -58,6 +58,7 @@ const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 let nextCid = 1;
 const conns = new Map();       // cid -> conexão
 const chatHistory = { br: [], global: [] };   // últimas mensagens (somem se o servidor reiniciar)
+const clubChat = new Map();   // chave do clube (nome em minúsculas) -> últimas mensagens do canal CLUBE
 const CHAT_KEEP = 30;
 const BallSim = require('./ballsim.js');
 const rooms = new Map();       // id da sala -> sala
@@ -347,7 +348,7 @@ function onJoin(c, m) {
   broadcastRoom(r);
   if (r.live) {   // a partida já está rolando: quem volta entra direto nela (em vez de ficar sozinho no lobby)
     c.x = null; c.z = null;
-    wsSend(c, { t: 'match_start', room: full(r), ...clock(r) });
+    wsSend(c, { t: 'match_start', room: full(r) });
     wsSend(c, { t: 'ball_owner', o: r.ballOwner });
     if (r.ball) wsSend(c, { t: 'ball', s: r.ball });
     if (r.paused) wsSend(c, { t: 'match_pause', on: true });
@@ -411,29 +412,23 @@ function onStart(c) {
   r.dirty = false;
   r.ballOwner = -1; r.ball = null; r.ballT = Date.now();
   r.sim = BallSim.create(r.field);   // a bola é do SERVIDOR: uma só, igual para todos
-  r.paused = false; r.left = r.duration * 1000; r.since = Date.now() + 3000;   // relógio da partida
   const f = full(r);
   for (const cid of r.members) {
     const p = conns.get(cid);
-    if (p) { p.x = null; p.z = null; wsSend(p, { t: 'match_start', room: f, ...clock(r) }); }
+    if (p) { p.x = null; p.z = null; wsSend(p, { t: 'match_start', room: f }); }
   }
   sendRoom(r, { t: 'ball_owner', o: r.ballOwner });
   log('PARTIDA começou na sala', r.id, '| jogadores:', r.members.length);
 }
 
 // ---------- pausa, cancelamento e convite de sala ----------
-function msLeft(r) { return r.paused ? r.left : Math.max(0, r.left - Math.max(0, Date.now() - r.since)); }
-function clock(r) { return { left: msLeft(r) / 1000, wait: Math.max(0, r.since - Date.now()) / 1000 }; }
 function sendRoom(r, obj) { for (const cid of r.members) { const p = conns.get(cid); if (p) wsSend(p, obj); } }
 function refreshSkin(c, m) { if (m.skin && typeof m.skin === 'object') c.skin = cleanSkin(m.skin); }   // skin nova vale já ao entrar na sala
 
 function onPause(c, m) {   // só o REF, só com a partida rolando
   const r = ownerRoom(c);
   if (!r || !r.live) return;
-  const on = m.on === true;
-  if (on && !r.paused) r.left = msLeft(r);
-  if (!on && r.paused) r.since = Date.now();
-  r.paused = on;
+  r.paused = m.on === true;
   sendRoom(r, { t: 'match_pause', on: r.paused });
   log(r.paused ? 'PARTIDA pausada' : 'PARTIDA retomada', 'na sala', r.id);
 }
@@ -827,6 +822,30 @@ async function supaGet(pathAndQuery, token) {
   return r.json();
 }
 
+async function supaRpc(fn, token) {
+  const r = await fetch(SUPA_URL + '/rest/v1/rpc/' + fn, {
+    method: 'POST',
+    headers: { apikey: SUPA_KEY, Authorization: 'Bearer ' + token, 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: '{}', signal: AbortSignal.timeout(3000),
+  });
+  if (!r.ok) return null;
+  return r.json();
+}
+
+// Selo de verificado e clube do jogador (vêm do banco, não do cliente). Se a migration da etapa 3 não foi
+// aplicada ou der erro, devolve vazio e o chat funciona normal (sem selo, sem canal CLUBE).
+async function loadExtras(token) {
+  try {
+    const d = await supaRpc('rft_me_json', token);
+    if (!d || typeof d !== 'object') return { verified: '', club: null };
+    const cl = d.club && d.club.name ? d.club : null;
+    return {
+      verified: String(d.verified || '').replace(/[^a-z]/g, '').slice(0, 20),
+      club: cl ? { name: String(cl.name).slice(0, 24), tag: String(cl.tag || '').slice(0, 6) } : null,
+    };
+  } catch (e) { return { verified: '', club: null }; }
+}
+
 // Devolve { uid, code, nick, level, skin } ou null se o token não vale / o jogador ainda não tem perfil.
 async function verifyToken(token) {
   if (!AUTH_ON || !token || token.length > 4096) return null;
@@ -846,6 +865,8 @@ async function onHello(c, m) {
   c.helloBusy = true;
   const ident = AUTH_ON ? await verifyToken(String(m.token || '')) : null;
   if (c.closed) return;
+  const extras = ident ? await loadExtras(String(m.token || '')) : { verified: '', club: null };
+  if (c.closed) return;
   if (AUTH_ON && !ident && REQUIRE_AUTH) { err(c, 'auth'); wsClose(c, 1008); return; }
   c.hello = true;
   if (ident) {
@@ -857,6 +878,10 @@ async function onHello(c, m) {
     c.level = Math.max(1, Math.min(999, parseInt(m.level, 10) || 1));
     c.skin = cleanSkin(m.skin);
   }
+  c.verified = extras.verified;
+  c.clubTag = extras.club ? extras.club.tag : '';
+  c.clubKey = extras.club ? extras.club.name.toLowerCase() : '';
+  c.region = ['br', 'us', 'es'].includes(String(m.region)) ? String(m.region) : 'br';   // bandeira = idioma escolhido (só visual)
   registerPlayer(c);
   wsSend(c, { t: 'welcome', cid: c.cid, region: REGION, online: onlineCount(), ver: SERVER_VERSION });
   if (c.pending && c.pending.length) {   // mensagens que chegaram junto com o hello (ex.: chat_join)
@@ -890,16 +915,25 @@ function onText(c, text) {
       c.chat = true;
       wsSend(c, { t: 'chat_ready' });
       for (const ch of Object.keys(chatHistory)) for (const msg of chatHistory[ch]) wsSend(c, msg);
+      if (c.clubKey) for (const msg of clubChat.get(c.clubKey) || []) wsSend(c, msg);
       break;
     case 'chat': {
-      const ch = m.ch === 'global' ? 'global' : 'br';
+      const ch = m.ch === 'global' ? 'global' : (m.ch === 'club' ? 'club' : 'br');
       const text = String(m.text || '').replace(/[\u0000-\u001f\u007f\u202a-\u202e]/g, '').trim().slice(0, 120);
       if (!c.chat || !text || Date.now() - (c.lastChat || 0) < 1500) break;   // anti-flood
+      if (ch === 'club' && !c.clubKey) break;                                   // sem clube não tem canal CLUBE
       c.lastChat = Date.now();
-      const msg = { t: 'chat', ch, name: c.name, text };
-      chatHistory[ch].push(msg);
-      if (chatHistory[ch].length > CHAT_KEEP) chatHistory[ch].shift();
-      for (const other of conns.values()) if (other.chat) wsSend(other, msg);
+      const msg = { t: 'chat', ch, name: c.name, text, verified: c.verified || '', region: c.region || 'br', tag: c.clubTag || '' };
+      if (ch === 'club') {
+        const h = clubChat.get(c.clubKey) || [];
+        h.push(msg); if (h.length > CHAT_KEEP) h.shift();
+        clubChat.set(c.clubKey, h);
+        for (const other of conns.values()) if (other.chat && other.clubKey === c.clubKey) wsSend(other, msg);
+      } else {
+        chatHistory[ch].push(msg);
+        if (chatHistory[ch].length > CHAT_KEEP) chatHistory[ch].shift();
+        for (const other of conns.values()) if (other.chat) wsSend(other, msg);
+      }
       break;
     }
     case 'ping': wsSend(c, { t: 'pong', n: parseInt(m.n, 10) || 0 }); break;
@@ -936,7 +970,7 @@ function onText(c, text) {
       if (r && r.live && (r.teams[c.cid] === 'red' || r.teams[c.cid] === 'blue')) {
         c.x = num(m.x, 500); c.z = num(m.z, 500);
         c.vx = num(m.vx, 100); c.vz = num(m.vz, 100); c.posT = Date.now();
-        relayPos(r, c);   // repassa na hora (antes esperava até 50 ms pelo próximo ciclo)
+        r.dirty = true;
       }
       break;
     }
@@ -947,14 +981,20 @@ function onText(c, text) {
 // ---------------------------------------------------------------- loops
 const r3 = (v) => Math.round(v * 1000) / 1000;
 
-// Posição de um jogador: vai para os outros da sala assim que chega.
-function relayPos(r, from) {
-  const msg = { t: 'snap', s: [[from.cid, r3(from.x), r3(from.z), r3(from.vx), r3(from.vz)]] };
-  for (const cid of r.members) {
-    const to = conns.get(cid);
-    if (to && to !== from) wsSend(to, msg);
+// Durante a partida: 20x por segundo manda a todos da sala a posição dos jogadores (menos a própria).
+setInterval(() => {
+  for (const r of rooms.values()) {
+    if (!r.live || !r.dirty) continue;
+    r.dirty = false;
+    const states = r.members.map((cid) => conns.get(cid)).filter((p) => p && p.x !== null);
+    for (const cid of r.members) {
+      const to = conns.get(cid);
+      if (!to) continue;
+      const s = states.filter((p) => p !== to).map((p) => [p.cid, r3(p.x), r3(p.z), r3(p.vx), r3(p.vz)]);
+      if (s.length) wsSend(to, { t: 'snap', s });
+    }
   }
-}
+}, SNAP_MS);
 
 // Batimento: manda ping a cada 5 s; quem não respondeu desde o último é considerado caído.
 setInterval(() => {
