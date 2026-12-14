@@ -347,7 +347,7 @@ function onJoin(c, m) {
   broadcastRoom(r);
   if (r.live) {   // a partida já está rolando: quem volta entra direto nela (em vez de ficar sozinho no lobby)
     c.x = null; c.z = null;
-    wsSend(c, { t: 'match_start', room: full(r) });
+    wsSend(c, { t: 'match_start', room: full(r), ...clock(r) });
     wsSend(c, { t: 'ball_owner', o: r.ballOwner });
     if (r.ball) wsSend(c, { t: 'ball', s: r.ball });
     if (r.paused) wsSend(c, { t: 'match_pause', on: true });
@@ -411,23 +411,29 @@ function onStart(c) {
   r.dirty = false;
   r.ballOwner = -1; r.ball = null; r.ballT = Date.now();
   r.sim = BallSim.create(r.field);   // a bola é do SERVIDOR: uma só, igual para todos
+  r.paused = false; r.left = r.duration * 1000; r.since = Date.now() + 3000;   // relógio da partida
   const f = full(r);
   for (const cid of r.members) {
     const p = conns.get(cid);
-    if (p) { p.x = null; p.z = null; wsSend(p, { t: 'match_start', room: f }); }
+    if (p) { p.x = null; p.z = null; wsSend(p, { t: 'match_start', room: f, ...clock(r) }); }
   }
   sendRoom(r, { t: 'ball_owner', o: r.ballOwner });
   log('PARTIDA começou na sala', r.id, '| jogadores:', r.members.length);
 }
 
 // ---------- pausa, cancelamento e convite de sala ----------
+function msLeft(r) { return r.paused ? r.left : Math.max(0, r.left - Math.max(0, Date.now() - r.since)); }
+function clock(r) { return { left: msLeft(r) / 1000, wait: Math.max(0, r.since - Date.now()) / 1000 }; }
 function sendRoom(r, obj) { for (const cid of r.members) { const p = conns.get(cid); if (p) wsSend(p, obj); } }
 function refreshSkin(c, m) { if (m.skin && typeof m.skin === 'object') c.skin = cleanSkin(m.skin); }   // skin nova vale já ao entrar na sala
 
 function onPause(c, m) {   // só o REF, só com a partida rolando
   const r = ownerRoom(c);
   if (!r || !r.live) return;
-  r.paused = m.on === true;
+  const on = m.on === true;
+  if (on && !r.paused) r.left = msLeft(r);
+  if (!on && r.paused) r.since = Date.now();
+  r.paused = on;
   sendRoom(r, { t: 'match_pause', on: r.paused });
   log(r.paused ? 'PARTIDA pausada' : 'PARTIDA retomada', 'na sala', r.id);
 }
@@ -930,7 +936,7 @@ function onText(c, text) {
       if (r && r.live && (r.teams[c.cid] === 'red' || r.teams[c.cid] === 'blue')) {
         c.x = num(m.x, 500); c.z = num(m.z, 500);
         c.vx = num(m.vx, 100); c.vz = num(m.vz, 100); c.posT = Date.now();
-        r.dirty = true;
+        relayPos(r, c);   // repassa na hora (antes esperava até 50 ms pelo próximo ciclo)
       }
       break;
     }
@@ -941,20 +947,14 @@ function onText(c, text) {
 // ---------------------------------------------------------------- loops
 const r3 = (v) => Math.round(v * 1000) / 1000;
 
-// Durante a partida: 20x por segundo manda a todos da sala a posição dos jogadores (menos a própria).
-setInterval(() => {
-  for (const r of rooms.values()) {
-    if (!r.live || !r.dirty) continue;
-    r.dirty = false;
-    const states = r.members.map((cid) => conns.get(cid)).filter((p) => p && p.x !== null);
-    for (const cid of r.members) {
-      const to = conns.get(cid);
-      if (!to) continue;
-      const s = states.filter((p) => p !== to).map((p) => [p.cid, r3(p.x), r3(p.z), r3(p.vx), r3(p.vz)]);
-      if (s.length) wsSend(to, { t: 'snap', s });
-    }
+// Posição de um jogador: vai para os outros da sala assim que chega.
+function relayPos(r, from) {
+  const msg = { t: 'snap', s: [[from.cid, r3(from.x), r3(from.z), r3(from.vx), r3(from.vz)]] };
+  for (const cid of r.members) {
+    const to = conns.get(cid);
+    if (to && to !== from) wsSend(to, msg);
   }
-}, SNAP_MS);
+}
 
 // Batimento: manda ping a cada 5 s; quem não respondeu desde o último é considerado caído.
 setInterval(() => {

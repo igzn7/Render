@@ -1,21 +1,19 @@
-# fly.toml app configuration file generated for render-sawbaa on 2026-12-10T12:55:45Z
-#
-# See https://docs.fly.io/reference/configuration for information about how to use this file.
-#
+app = "render-sawbaa"
+primary_region = "gru"
 
-app = 'render-sawbaa'
-primary_region = 'gru'
+[env]
+  PORT = "9080"
+  REGION = "Brasil"
+  SUPABASE_URL = "https://owxxlnzbqgudjojmjytt.supabase.co"
+  SUPABASE_KEY = "sb_publishable_J0NpPyet9PBdXZdQJppCgA_gZNlLekX"
 
-[build]
 [http_service]
   internal_port = 9080
   force_https = true
-  auto_stop_machines = 'stop'
+  auto_stop_machines = "stop"
   auto_start_machines = true
   min_machines_running = 0
-  processes = ['app']
 
 [[vm]]
-  memory = '256mb'
-  cpu_kind = 'shared'
-  cpus = 1
+  size = "shared-cpu-1x"
+  memory = "256mb"

@@ -1,0 +1,18 @@
+name: Publicar no Fly (Brasil)
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  fly:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+      - run: flyctl deploy --remote-only --ha=false
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+      # as salas ficam na memória: tem que ser uma máquina só
+      - run: flyctl scale count 1 --yes
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
